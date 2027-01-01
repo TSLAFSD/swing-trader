@@ -277,7 +277,9 @@ def _exit_reason_for(row: dict, ind: pd.DataFrame) -> str | None:
 
 # --- public entry point --------------------------------------------------
 
-def update_paper_portfolio(market: str, signals, store, *, open_path=None, trades_path=None) -> dict:
+def update_paper_portfolio(
+    market: str, signals, store, *, open_path=None, trades_path=None, session: date | None = None,
+) -> dict:
     """Run one confirmed-scan update of the virtual portfolio for `market`.
 
     Exits this market's open positions through the live exit path, then opens
@@ -298,11 +300,20 @@ def update_paper_portfolio(market: str, signals, store, *, open_path=None, trade
     open_path = open_path or settings.PAPER_OPEN_FILE
     trades_path = trades_path or settings.PAPER_TRADES_FILE
 
-    open_rows = _load_open(open_path)
-    data = store.load(market)
+    if session:
+        # A bad live ledger must never become an apparently empty portfolio.
+        open_rows = json.loads(open_path.read_text(encoding="utf-8"))
+        if not isinstance(open_rows, list) or market != "us":
+            raise ValueError("Invalid live paper state")
+    else:
+        open_rows = _load_open(open_path)
+    data = store.load(market, end=session) if session else store.load(market)
     if not data.empty:
         data = data.copy()
         data["date"] = pd.to_datetime(data["date"]).dt.date
+    if session:
+        available = set(data.loc[data["date"].eq(session), "ticker"]) if not data.empty else set()
+        summary["unpriced"] = 0
 
     # 1) EXIT: evaluate this market's open positions (other markets untouched —
     #    they are evaluated on their own scan).
@@ -312,8 +323,14 @@ def update_paper_portfolio(market: str, signals, store, *, open_path=None, trade
         if row.get("market") != market:
             survivors.append(row)
             continue
+        if session and row["ticker"] not in available:
+            survivors.append(row)
+            summary["unpriced"] += 1
+            continue
         ind = _indicator_frame(data, row["ticker"])
         if ind is None:
+            if session:
+                raise RuntimeError("Unverified paper indicators")
             survivors.append(row)
             continue
         since = _since_entry(ind, date.fromisoformat(row["entry_date"]))
@@ -324,17 +341,21 @@ def update_paper_portfolio(market: str, signals, store, *, open_path=None, trade
         try:
             reason = _exit_reason_for(row, ind)
         except Exception:
+            if session:
+                raise
             logger.exception("paper: exit check failed for %s", row["ticker"])
         if reason:
             closed_records.append(_close(row, since, reason))
         else:
             survivors.append(_mark(row, since))
 
-    # 2) ENTRY: fresh A-grade signals not already held, capped at the slot limit
-    #    (capital-level: count is across BOTH markets, like live positions).
-    held = {r["ticker"] for r in survivors}
-    used = len(survivors)
+    # Archived holdings are retained, but do not consume US-only runner slots.
+    live = [r for r in survivors if not session or r["market"] == market]
+    held = {r["ticker"] for r in live}
+    used = len(live)
     for sig in signals:
+        if session and (sig.signal_date != session or sig.ticker not in available or sig.market != market):
+            raise RuntimeError("Unverified paper entry")
         if used >= settings.MAX_POSITION_SLOTS:
             break
         if sig.grade not in settings.PAPER_GRADES:
@@ -350,5 +371,5 @@ def update_paper_portfolio(market: str, signals, store, *, open_path=None, trade
     if closed_records:
         summary["trades_total"] = _append_trades(closed_records, trades_path)
     summary["closed"] = closed_records
-    summary["open_total"] = len(survivors)
+    summary["open_total"] = used
     return summary

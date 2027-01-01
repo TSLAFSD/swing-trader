@@ -8,6 +8,7 @@ import logging
 import time
 from datetime import date, timedelta
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
@@ -16,6 +17,24 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 SOURCE_NAME = "yfinance"
+
+
+def checked_batch(flat: pd.DataFrame, required_day: date) -> pd.DataFrame:
+    """Discard unusable bars and refuse an ambiguous or entirely stale response."""
+    if flat.empty or flat["date"].isna().any() or flat["date"].gt(required_day).any():
+        raise RuntimeError("Invalid batch date")
+    if flat.duplicated(["ticker", "date"]).any():
+        raise RuntimeError("Conflicting daily bars")
+    prices = flat[["open", "high", "low", "close"]]
+    usable = (
+        np.isfinite(prices).all(axis=1) & prices.gt(0).all(axis=1)
+        & prices.high.eq(prices.max(axis=1)) & prices.low.eq(prices.min(axis=1))
+        & np.isfinite(flat["volume"]) & flat["volume"].gt(0)
+    )
+    verified = flat.loc[usable]
+    if not verified["date"].eq(required_day).any():
+        raise RuntimeError("Missing batch session")
+    return verified
 
 
 def _flatten_batch(raw: pd.DataFrame, tickers: list[str]) -> pd.DataFrame:
@@ -103,9 +122,11 @@ def fetch_us_ohlcv(
                 raise RuntimeError("No batch data")
             logger.warning("us_fetcher: empty batch result: %s...", batch[:3])
             continue
+        if required_day and len(batch) > 1 and not isinstance(raw.columns, pd.MultiIndex):
+            raise RuntimeError("Unidentified multi-symbol response")
         flat = _flatten_batch(raw, batch)
-        if required_day and (flat.empty or not flat["date"].eq(required_day).any()):
-            raise RuntimeError("Missing batch session")
+        if required_day:
+            flat = checked_batch(flat, required_day)
         if not flat.empty:
             frames.append(flat)
         if i + batch_size < len(tickers):

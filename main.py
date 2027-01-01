@@ -46,7 +46,9 @@ def _publish(publish: bool) -> None:
     publish_to_data_branch()
 
 
-def _scan(market: str, preliminary: bool = False, publish: bool = True, session: date | None = None) -> None:
+def _scan(
+    market: str, preliminary: bool = False, publish: bool = True, session: date | None = None,
+) -> int | None:
     """Full confirmed-scan pipeline for one market."""
     from src.analysis.base_strategy import load_strategy_config
     from src.analysis.registry import get_strategies
@@ -92,11 +94,16 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
     store.upsert(ohlcv, market)
 
     names = dict(zip(universe["ticker"], universe["name"]))
-    universe_data = store.load(market)
+    universe_data = store.load(market, end=session)
     if session:
-        tickers = set(ohlcv.loc[ohlcv["date"] == session, "ticker"])
-        universe_data = universe_data.loc[universe_data["ticker"].isin(tickers)]
+        closes = ohlcv.loc[ohlcv["date"].eq(session)].set_index("ticker")["close"].to_dict()
+        universe_data = universe_data.loc[universe_data["ticker"].isin(closes)]
     result = scan_market(market, universe_data, names)
+    if session and (result.scan_date != session or result.market != market or any(
+        s.signal_date != session or s.market != market or closes.get(s.ticker) != s.price
+        for s in result.signals + result.references
+    )):
+        raise RuntimeError("Signal and market close disagree")
 
     # Circuit breaker: mute suspended strategies' signals.
     cb_state = circuit_breaker.load_state()
@@ -108,7 +115,7 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
     # Rebuy cooldown: drop fresh signals for recently removed tickers.
     from src.commands.positions_cmd import cooldown_blocked
 
-    blocked = cooldown_blocked([s.ticker for s in result.signals])
+    blocked = cooldown_blocked([s.ticker for s in result.signals], today=session)
     if blocked:
         logger.info("rebuy cooldown dropped: %s", sorted(blocked))
         result.signals = [s for s in result.signals if s.ticker not in blocked]
@@ -132,9 +139,13 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
         try:
             df_ind = result.signal_frames.get(sig.ticker)
             if df_ind is None:
+                if session:
+                    raise ValueError("Missing signal data")
                 continue
             strategy = strategies.get(sig.strategy_id)
             if strategy is None:
+                if session:
+                    raise ValueError("Missing strategy")
                 logger.warning("no strategy instance for %s — skipping", sig.strategy_id)
                 continue
             conf = ticker_confidence(df_ind, strategy, sig.ticker, market)
@@ -173,6 +184,9 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
             except Exception:
                 logger.exception("distribution badge failed for %s — signal kept", sig.ticker)
 
+            if session:
+                # This runner publishes no HTML and must not read account details.
+                continue
             corr_warn = None
             if held and held_data is not None and not held_data.empty:
                 closes = {sig.ticker: df_ind["close"]}
@@ -206,7 +220,8 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
 
     # ALL ranked signals + observe-lane references (weekly tracking; references
     # build the realized sample a future Phase-4 re-validation can lean on).
-    tracker.record_signals(result.signals + result.references)
+    if not session or result.signals or result.references:
+        tracker.record_signals(result.signals + result.references)
 
     # Send-stage cutoffs (A-2): reports above were already generated for all.
     from src.notify.send_filter import filter_for_send
@@ -217,14 +232,16 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
     # Position monitoring (sell alerts + holdings one-liners; Telegram ONLY).
     from src.analysis.indicators import compute_indicators
 
-    data = store.load(market)
-    data["date"] = __import__("pandas").to_datetime(data["date"]).dt.date
+    if not session:
+        data = store.load(market)
+        data["date"] = __import__("pandas").to_datetime(data["date"]).dt.date
     sell_msgs: list[str] = []
     holding_rows: list[dict] = []
     from src.risk.distribution import check_distribution
     from src.risk.positions import save_positions, update_trailing_state
 
-    all_positions = load_positions()
+    # The US runner checks holdings only after the data publication succeeds.
+    all_positions = [] if session else load_positions()
     market_positions = [p for p in all_positions if p.market == market]
     position_frames: dict[str, object] = {}
     for pos in market_positions:
@@ -278,10 +295,12 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
     # path as the live monitor (forward OOS track record). Runs before _publish
     # so paper/trades.parquet + paper/open.json ride the data branch. Note
     # result.signals here is already send-filtered (the actually-alerted set).
+    unpriced = 0
     if not preliminary and settings.PAPER_ENABLED:
         from src.paper.portfolio import update_paper_portfolio
 
-        paper = update_paper_portfolio(market, result.signals, store)
+        paper = update_paper_portfolio(market, result.signals, store, session=session)
+        unpriced = paper.get("unpriced", 0)
         logger.info(
             "paper portfolio: +%d open, -%d closed, %d held",
             paper["n_opened"], len(paper["closed"]), paper["open_total"],
@@ -300,18 +319,13 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True, session:
         now = datetime.now(timezone.utc)
         if eligible("close", now) != session or failed_tickers:
             raise RuntimeError("A changed session or incomplete analysis blocked publication")
-        path = build_feed(result.signals, {}, {})
+        path = build_feed(result.signals, us_only=True)
         payload = json.loads(path.read_text())
-        payload["signals"] = [item for item in payload["signals"] if item["market"] == "us"]
         payload["last_scan_session"] = session.isoformat()
         payload["last_scan_completed_at"] = now.isoformat(timespec="seconds")
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
-        for message in sell_msgs:
-            telegram.send_message(message)
-        warnings = [row for row in holding_rows if row.get("near_stop")]
-        if warnings:
-            telegram.send_message(messages.holdings_summary(warnings))
-        return
+        unavailable_index = bool(result.regime and result.regime.index_above_sma60 is None)
+        return len(result.anomalies) + unpriced + int(unavailable_index)
     build_feed(result.signals, urls, kr_markets)
 
     _publish(publish)
@@ -487,7 +501,7 @@ def _weekly(publish: bool = True) -> None:
     telegram.send_message(text)
 
 
-def _feedback(publish: bool = True) -> None:
+def _feedback(publish: bool = True, *, existing_us: bool = False) -> None:
     """On-demand 'what worked' analysis from the paper datasets (read-only).
 
     Reads signals.parquet (+ forward returns) and paper/trades.parquet, writes
@@ -500,10 +514,15 @@ def _feedback(publish: bool = True) -> None:
     from src.paper import feedback as fb
     from src.paper import portfolio as paper
 
-    restore_from_data_branch()
+    if not existing_us:
+        restore_from_data_branch()
     store = ParquetStore()
-    fwd = tracker.forward_returns(store, tracker.load_signals())
-    report = fb.build_feedback(fwd, paper.load_trades())
+    signals, trades = tracker.load_signals(), paper.load_trades()
+    if existing_us:
+        signals = signals.loc[signals["market"].eq("us")]
+        trades = trades.loc[trades["market"].eq("us")]
+    fwd = tracker.forward_returns(store, signals)
+    report = fb.build_feedback(fwd, trades)
     fb.write_findings(report)
     if publish:
         try:

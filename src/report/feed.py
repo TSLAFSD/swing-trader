@@ -136,7 +136,30 @@ def _merge_signals(existing: list[dict], new_cards: list[dict]) -> list[dict]:
     return cards[: settings.FEED_MAX_SIGNALS]
 
 
-def _paper_block() -> dict:
+def _us_cards(cards: list[dict]) -> list[dict]:
+    """Republish only the issued card schema, without owner tags or old links."""
+    fields = (
+        "signal_date", "ticker", "name", "market", "strategy_id", "strategy_name",
+        "strength", "grade", "grade_value", "confidence", "regime_factor", "price",
+        "entry_zone_top", "stop_loss", "take_profit", "exit_mode", "wyckoff_badge",
+        "reason", "contrarian",
+    )
+    result = []
+    for card in cards:
+        if card["market"] != "us":
+            continue
+        public = {key: card[key] for key in fields if key in card}
+        public["yahoo_symbol"] = card["ticker"]
+        public["report_url"] = None
+        public["tags"] = [
+            text for text in card.get("tags") or []
+            if isinstance(text, str) and "보유 중인" not in text and "슬롯 가득" not in text
+        ]
+        result.append(public)
+    return result
+
+
+def _paper_block(us_only: bool = False) -> dict:
     """Virtual paper-portfolio snapshot (recomputed; not a source of truth)."""
     try:
         from src.paper import portfolio as paper
@@ -144,6 +167,9 @@ def _paper_block() -> dict:
 
         trades = paper.load_trades()
         open_rows = paper.load_open()
+        if us_only:
+            trades = trades.loc[trades["market"].eq("us")]
+            open_rows = [row for row in open_rows if row["market"] == "us"]
         summary = paper_stats.summarize(trades, open_rows)
         curve = paper_stats.equity_curve(trades)
 
@@ -165,6 +191,8 @@ def _paper_block() -> dict:
             "recent_closed": recent_closed,
         })
     except Exception:
+        if us_only:
+            raise
         logger.exception("feed: paper block failed")
         return {}
 
@@ -207,6 +235,8 @@ def build_feed(
     urls: dict[str, str] | None = None,
     kr_markets: dict[str, str] | None = None,
     path: Path | None = None,
+    *,
+    us_only: bool = False,
 ) -> Path:
     """Build/merge ``feed.json`` and write it under the data root.
 
@@ -229,19 +259,23 @@ def build_feed(
             prior = json.loads(out_path.read_text())
             existing = prior.get("signals", []) if isinstance(prior, dict) else []
         except Exception:
+            if us_only:
+                raise
             logger.warning("feed: could not read prior %s; starting fresh", out_path)
 
     names = _strategy_names()
     new_cards = [
         _signal_card(s, urls.get(s.ticker), names, kr_markets.get(s.ticker)) for s in (signals or [])
     ]
+    if us_only:
+        existing, new_cards = _us_cards(existing), _us_cards(new_cards)
     cards = _merge_signals(existing, new_cards)
 
     feed = {
         "schema_version": settings.FEED_SCHEMA_VERSION,
         "generated_at": datetime.now(KST).isoformat(timespec="seconds"),
         "signals": cards,
-        "paper": _paper_block(),
+        "paper": _paper_block(us_only),
         "system": _system_block(),
     }
 

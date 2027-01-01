@@ -194,7 +194,8 @@ def scan_market(
 
     # Layer 2: regime downgrade.
     breadth = (breadth_above / breadth_total * 100.0) if breadth_total else float("nan")
-    regime = get_regime(market, breadth) if fetch_regime else None
+    close_day = scan_date if market == "us" else None
+    regime = get_regime(market, breadth, session=close_day) if fetch_regime else None
     if regime is not None and regime.downgrade_factor < 1.0:
         for sig in signals:
             sig.strength = round(sig.strength * regime.downgrade_factor, 1)

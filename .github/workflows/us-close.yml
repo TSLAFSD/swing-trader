@@ -42,19 +42,26 @@ jobs:
       - name: Verify calendar and restored market data
         run: python -B us_job.py check
       - name: Run US confirmed close
+        id: collect
         if: inputs.check_only != true
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -B us_job.py close
       - name: Publish only US market observations and simulation data
-        if: inputs.check_only != true
+        id: publish
+        if: inputs.check_only != true && steps.collect.outputs.issue_count != ''
         working-directory: data
         run: |
           if git diff --quiet -- app/feed.json; then exit 0; fi
           git add -- app/feed.json us/*.parquet signals/signals.parquet paper/open.json paper/trades.parquet
           git -c user.email='pipeline@users.noreply.github.com' -c user.name='US market data' commit -q -m 'Update US closing prices and watchlist'
           git push origin HEAD:refs/heads/data
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+      - name: Send risk warnings after a successful publication
+        if: steps.publish.outputs.published == 'true'
+        env:
+          US_ISSUE_COUNT: ${{ steps.collect.outputs.issue_count }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -B us_job.py notify
       - name: Report an operational failure
         if: failure() && inputs.check_only != true
         env:

@@ -245,9 +245,9 @@ def cooldown_blocked(tickers: list[str], today: date | None = None) -> set[str]:
     return blocked
 
 
-def positions_report() -> None:
+def positions_report(*, market: str | None = None) -> None:
     """/positions — current holdings with last stored close (Telegram only)."""
-    positions = load_positions()
+    positions = [pos for pos in load_positions() if not market or pos.market == market]
     if not positions:
         send_message("💼 보유 종목이 없습니다. /add {티커} {가격} {수량} 으로 추가하세요.")
         return
