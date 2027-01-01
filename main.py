@@ -46,7 +46,7 @@ def _publish(publish: bool) -> None:
     publish_to_data_branch()
 
 
-def _scan(market: str, preliminary: bool = False, publish: bool = True) -> None:
+def _scan(market: str, preliminary: bool = False, publish: bool = True, session: date | None = None) -> None:
     """Full confirmed-scan pipeline for one market."""
     from src.analysis.base_strategy import load_strategy_config
     from src.analysis.registry import get_strategies
@@ -64,16 +64,22 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True) -> None:
 
     from src.data.store import restore_from_data_branch
 
-    restore_from_data_branch()  # fresh runner checkout: pull the archive first
+    if session is None:
+        restore_from_data_branch()
+    elif market != "us" or preliminary or publish:
+        raise ValueError("Expected a US close in an existing data checkout")
     store = ParquetStore()
-    start = date.today() - timedelta(days=365 * settings.HISTORY_YEARS)
+    start = (session or date.today()) - timedelta(days=365 * settings.HISTORY_YEARS)
     kr_third = False
     kr_markets: dict[str, str] = {}  # ticker -> KOSPI | KOSDAQ (yfinance suffix)
     if market == "us":
         from src.data.us_fetcher import fetch_us_ohlcv
 
         universe = load_us_universe(refresh=True)
-        ohlcv = fetch_us_ohlcv(universe["ticker"].tolist(), start=start)
+        options = {} if session is None else {"end": session + timedelta(days=1), "required_day": session}
+        ohlcv = fetch_us_ohlcv(universe["ticker"].tolist(), start=start, **options)
+        if session and (ohlcv.empty or max(ohlcv["date"]) != session):
+            raise RuntimeError("Incomplete close")
     else:
         from src.data.kr_fetcher import fetch_kr_ohlcv, yfinance_fallback_used
 
@@ -86,7 +92,11 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True) -> None:
     store.upsert(ohlcv, market)
 
     names = dict(zip(universe["ticker"], universe["name"]))
-    result = scan_market(market, store.load(market), names)
+    universe_data = store.load(market)
+    if session:
+        tickers = set(ohlcv.loc[ohlcv["date"] == session, "ticker"])
+        universe_data = universe_data.loc[universe_data["ticker"].isin(tickers)]
+    result = scan_market(market, universe_data, names)
 
     # Circuit breaker: mute suspended strategies' signals.
     cb_state = circuit_breaker.load_state()
@@ -107,7 +117,7 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True) -> None:
     from src.risk.correlation import correlation_warning
     from src.risk.kelly import kelly_hint_kr
 
-    held = [p.ticker for p in load_positions() if p.market == market]
+    held = [] if session else [p.ticker for p in load_positions() if p.market == market]
     held_data = store.load(market, tickers=held) if held else None
     strategies = {s.strategy_id: s for s in get_strategies(enabled_only=False)}
     urls: dict[str, str] = {}
@@ -259,7 +269,7 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True) -> None:
     # U7/G-1: persist ATR-trailing state — CONFIRMED scans only (preliminary
     # scans may carry in-progress bars). Saved only when values changed;
     # the workflow commits positions.yaml only on a real diff.
-    if not preliminary and update_trailing_state(market_positions, position_frames):
+    if not session and not preliminary and update_trailing_state(market_positions, position_frames):
         save_positions(all_positions)
         logger.info("positions.yaml trailing state updated")
 
@@ -282,6 +292,26 @@ def _scan(market: str, preliminary: bool = False, publish: bool = True) -> None:
     # data-branch push (no publisher/store change — picked up by the *.json glob).
     from src.report.feed import build_feed
 
+    if session:
+        from datetime import datetime, timezone
+        import json
+        from us_job import session as eligible
+
+        now = datetime.now(timezone.utc)
+        if eligible("close", now) != session or failed_tickers:
+            raise RuntimeError("A changed session or incomplete analysis blocked publication")
+        path = build_feed(result.signals, {}, {})
+        payload = json.loads(path.read_text())
+        payload["signals"] = [item for item in payload["signals"] if item["market"] == "us"]
+        payload["last_scan_session"] = session.isoformat()
+        payload["last_scan_completed_at"] = now.isoformat(timespec="seconds")
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+        for message in sell_msgs:
+            telegram.send_message(message)
+        warnings = [row for row in holding_rows if row.get("near_stop")]
+        if warnings:
+            telegram.send_message(messages.holdings_summary(warnings))
+        return
     build_feed(result.signals, urls, kr_markets)
 
     _publish(publish)

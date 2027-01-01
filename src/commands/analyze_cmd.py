@@ -179,7 +179,7 @@ def analyze(ticker: str, publish: bool = True) -> None:
     if ohlcv is None or ohlcv.empty:
         send_message(
             f"❌ '{ticker}' 종목을 찾을 수 없습니다.\n"
-            f"미국 주식은 티커(예: AAPL), 한국 주식은 6자리 코드(예: 005930)로 입력해주세요."
+            "미국주식 티커를 입력해 주세요."
         )
         return
     df_ind = compute_indicators(ohlcv.sort_values("date").reset_index(drop=True))
@@ -191,6 +191,6 @@ def analyze(ticker: str, publish: bool = True) -> None:
     send_message(
         f"🔍 {ticker} 딥 분석 완료\n"
         f"현재가 기준 z-score {z_txt} · {regime.label_kr}\n"
-        f"📄 {report_url(path)}"
+        + (f"📄 {report_url(path)}" if publish else "상세 보고서 공개 저장은 중지되어 있습니다.")
     )
     logger.info("analyze %s done: %s", ticker, path.name)

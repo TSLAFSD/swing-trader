@@ -1,67 +1,41 @@
-# Telegram command executor — triggered by the Cloudflare Worker via
-# repository_dispatch. Replies to the owner through Telegram when done.
-# Alerts work fully even if the Worker is never deployed (this just won't fire).
 name: commands
-
 on:
   repository_dispatch:
     types: [telegram-command]
 
+permissions:
+  contents: read
 concurrency:
-  group: data-storage-branch # /add /remove mutate positions.yaml + data branch
+  group: read-only-command
   cancel-in-progress: false
 
-permissions:
-  contents: write
-
 jobs:
-  execute:
+  scan:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: data
+          ref: data
+          persist-credentials: false
+          sparse-checkout: |
+            us
+            app
+            signals
+            paper
+            state
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: '3.12'
           cache: pip
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Execute command
+      - run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Read-only owner command
         env:
-          CMD: ${{ github.event.client_payload.command }}
-          ARGS: ${{ join(github.event.client_payload.args, ' ') }}
-        run: |
-          set -euo pipefail
-          echo "command: $CMD args: $ARGS"
-          read -ra A <<< "$ARGS"
-          case "$CMD" in
-            /add)      python main.py position-add "${A[0]}" "${A[1]}" "${A[2]}" 2>&1 | tee run.log ;;
-            /remove)
-              if [ -n "${A[1]:-}" ]; then
-                python main.py position-remove "${A[0]}" "${A[1]}" 2>&1 | tee run.log
-              else
-                python main.py position-remove "${A[0]}" 2>&1 | tee run.log
-              fi
-              ;;
-            /positions) python main.py positions-report 2>&1 | tee run.log ;;
-            /scan)     python main.py "scan-${A[0]}" 2>&1 | tee run.log ;;
-            /analyze)  python main.py analyze "${A[0]}" 2>&1 | tee run.log ;;
-            /feedback) python main.py feedback 2>&1 | tee run.log ;;
-            *) echo "unknown command $CMD" | tee run.log; exit 1 ;;
-          esac
-      - name: Commit positions.yaml if changed
-        run: |
-          if ! git diff --quiet config/positions.yaml; then
-            git config user.email "pipeline@swing-trader"
-            git config user.name "swing-trader pipeline"
-            git add config/positions.yaml
-            git commit -m "positions: ${{ github.event.client_payload.command }} via Telegram"
-            git push
-          fi
-      - name: Failure alert (Telegram)
-        if: failure()
-        run: python -m src.notify.error_alert "텔레그램 명령(${{ github.event.client_payload.command }})" run.log
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -B us_job.py command

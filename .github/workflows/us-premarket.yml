@@ -1,33 +1,56 @@
-# US Gap Guard (§11.1): 평일 16:37 KST = 07:37 UTC, just before US pre-market.
-# Triggered by the Cloudflare Worker cron (repository_dispatch: cron-us-premarket)
-# — GitHub-native schedule was retired (multi-hour lag). Price re-check ONLY (no
-# signal recomputation, no data-branch writes — hence no concurrency group).
-# Silent when there were no US signals.
 name: us-premarket
-
 on:
-  repository_dispatch:
-    types: [cron-us-premarket]
+  schedule:
+    - cron: '7 9 * * 1-5'   # Monday to Friday at 18:07 KST
   workflow_dispatch:
+    inputs:
+      check_only:
+        type: boolean
+        default: true
+        description: 'Validate the calendar and existing data without publishing or sending alerts'
+
+permissions:
+  contents: read
+concurrency:
+  group: data-storage-branch
+  cancel-in-progress: false
 
 jobs:
-  gap-guard:
+  scan:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # read-only restore of the data branch
+    timeout-minutes: 4
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: data
+          ref: data
+          persist-credentials: false
+          sparse-checkout: |
+            us
+            app
+            signals
+            paper
+            state
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: '3.12'
           cache: pip
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Run gap guard
-        run: python main.py gap-guard-us 2>&1 | tee run.log
-      - name: Failure alert (Telegram)
-        if: failure()
-        run: python -m src.notify.error_alert "미국 프리마켓 갭 체크" run.log
+      - run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Verify calendar and restored market data
+        run: python -B us_job.py check
+      - name: Recheck the prior US session only
+        if: inputs.check_only != true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -B us_job.py gap
+      - name: Report an operational failure
+        if: failure() && inputs.check_only != true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -B us_job.py failure

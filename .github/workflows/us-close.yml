@@ -1,47 +1,63 @@
-# US confirmed scan (Russell 1000): 화-토 07:07 KST = Mon-Fri 22:07 UTC.
-# Triggered by the Cloudflare Worker cron (repository_dispatch: cron-us-close) —
-# GitHub-native schedule was retired (multi-hour lag).
 name: us-close
-
 on:
-  repository_dispatch:
-    types: [cron-us-close]
+  schedule:
+    - cron: '7 22 * * 0-4'   # Monday to Friday at 07:07 KST
   workflow_dispatch:
+    inputs:
+      check_only:
+        type: boolean
+        default: true
+        description: 'Validate the calendar and existing data without publishing or sending alerts'
 
+permissions:
+  contents: write
 concurrency:
   group: data-storage-branch
   cancel-in-progress: false
 
-permissions:
-  contents: write
-
 jobs:
   scan:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: data
+          ref: data
+          sparse-checkout: |
+            us
+            app
+            signals
+            paper
+            state
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: '3.12'
           cache: pip
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-      - name: Run US confirmed scan
-        run: python main.py scan-us 2>&1 | tee run.log
-      - name: Commit trailing-stop state if changed # U7/G-1: diff only on real change
+      - run: python -m pip install --disable-pip-version-check -q -r requirements.txt
+      - name: Verify calendar and restored market data
+        run: python -B us_job.py check
+      - name: Run US confirmed close
+        if: inputs.check_only != true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -B us_job.py close
+      - name: Publish only US market observations and simulation data
+        if: inputs.check_only != true
+        working-directory: data
         run: |
-          if ! git diff --quiet config/positions.yaml; then
-            git config user.email "pipeline@swing-trader"
-            git config user.name "swing-trader pipeline"
-            git add config/positions.yaml
-            git commit -m "positions: trailing-stop state (us-close)"
-            git push
-          fi
-      - name: Failure alert (Telegram)
-        if: failure()
-        run: python -m src.notify.error_alert "미국 정규 스캔" run.log
+          if git diff --quiet -- app/feed.json; then exit 0; fi
+          git add -- app/feed.json us/*.parquet signals/signals.parquet paper/open.json paper/trades.parquet
+          git -c user.email='pipeline@users.noreply.github.com' -c user.name='US market data' commit -q -m 'Update US closing prices and watchlist'
+          git push origin HEAD:refs/heads/data
+      - name: Report an operational failure
+        if: failure() && inputs.check_only != true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -B us_job.py failure

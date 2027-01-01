@@ -58,6 +58,7 @@ def fetch_us_ohlcv(
     end: date | None = None,
     batch_size: int = settings.US_BATCH_SIZE,
     sleep_sec: float = settings.US_BATCH_SLEEP_SEC,
+    required_day: date | None = None,
 ) -> pd.DataFrame:
     """Fetch adjusted daily OHLCV for US tickers in rate-limited batches.
 
@@ -93,12 +94,18 @@ def fetch_us_ohlcv(
                 progress=False,
             )
         except Exception:
+            if required_day:
+                raise
             logger.exception("us_fetcher: batch download failed: %s", batch[:3])
             continue
         if raw is None or raw.empty:
+            if required_day:
+                raise RuntimeError("No batch data")
             logger.warning("us_fetcher: empty batch result: %s...", batch[:3])
             continue
         flat = _flatten_batch(raw, batch)
+        if required_day and (flat.empty or not flat["date"].eq(required_day).any()):
+            raise RuntimeError("Missing batch session")
         if not flat.empty:
             frames.append(flat)
         if i + batch_size < len(tickers):

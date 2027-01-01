@@ -30,7 +30,30 @@ def _latest_price(ticker: str) -> float | None:
     return None
 
 
-def check_us_gaps(today: date | None = None) -> list[dict]:
+def _premarket_price(ticker):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    import math
+    import yfinance as yf
+
+    eastern = ZoneInfo("America/New_York")
+    try:
+        bars = yf.Ticker(ticker).history(period="1d", interval="1m", prepost=True, auto_adjust=False)
+        now = datetime.now(eastern)
+        stamp = bars.index[-1].to_pydatetime()
+        if stamp.utcoffset() is None:
+            return None
+        when = stamp.astimezone(eastern)
+        price = float(bars["Close"].iloc[-1])
+        if (when.date() == now.date() and when <= now and 4 <= when.hour and
+                (when.hour, when.minute) < (9, 30) and math.isfinite(price) and price > 0):
+            return price
+    except Exception:
+        pass
+    return None
+
+
+def check_us_gaps(today: date | None = None, *, published: set[tuple[str, str]] | None = None) -> list[dict]:
     """Compare this morning's US BUY signals against current quotes.
 
     Returns:
@@ -46,7 +69,11 @@ def check_us_gaps(today: date | None = None) -> list[dict]:
     ]
     # The us-close scan stamps the previous US trading day's date; also accept
     # signals logged within the last calendar day.
-    if todays.empty:
+    if published is not None:
+        todays = todays[pd.to_datetime(todays["signal_date"]).dt.date == today]
+        todays = todays.loc[[(t, strategy) in published for t, strategy in
+                             zip(todays["ticker"], todays["strategy_id"])]]
+    elif todays.empty:
         recent_cut = pd.Timestamp(today) - pd.Timedelta(days=1)
         todays = signals[
             (signals["market"] == "us")
@@ -54,8 +81,12 @@ def check_us_gaps(today: date | None = None) -> list[dict]:
         ]
     items: list[dict] = []
     threshold = settings.GAP_ALERT_PCT
+    prices = {}
     for _, row in todays.iterrows():
-        current = _latest_price(row["ticker"])
+        ticker = row["ticker"]
+        if ticker not in prices:
+            prices[ticker] = _premarket_price(ticker) if published is not None else _latest_price(ticker)
+        current = prices[ticker]
         if current is None:
             continue
         sig_price = float(row["price"])

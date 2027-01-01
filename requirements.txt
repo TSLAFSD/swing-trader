@@ -59,3 +59,4 @@ websockets==16.0
 wrapt==2.2.1
 xyzservices==2026.3.0
 yfinance==1.4.1
+exchange-calendars==4.13.5
